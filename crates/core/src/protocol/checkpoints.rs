@@ -8,15 +8,20 @@ use url::Url;
 
 use chrono::{TimeZone, Utc};
 use delta_kernel::snapshot::Snapshot;
+use delta_kernel::table_features::TableFeature;
 use futures::{StreamExt, TryStreamExt};
 use regex::Regex;
 use tracing::{debug, error, warn};
 
-use crate::kernel::{Version, spawn_blocking_with_span};
+use crate::kernel::transaction::PROTOCOL;
+use crate::kernel::{Protocol, Version, spawn_blocking_with_span};
 use crate::logstore::{DELTA_LOG_REGEX, LogStore, with_operation};
 use crate::table::config::{TablePropertiesExt as _, TableProperty};
 use crate::{DeltaResult, DeltaTableError};
 use crate::{DeltaTable, open_table_with_version};
+
+const REQUIRE_CHECKPOINT_PROTECTION_BEFORE_VERSION: &str =
+    "delta.requireCheckpointProtectionBeforeVersion";
 
 static CHECKPOINT_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"_delta_log/(\d{20})\.(checkpoint).*$").unwrap());
@@ -43,17 +48,38 @@ pub(crate) async fn create_checkpoint_for(
 
     let catalog_log_tail = log_store.catalog_log_tail().await?;
     let task_engine = engine.clone();
-    let snapshot = spawn_blocking_with_span(move || {
+    let (snapshot, latest) = spawn_blocking_with_span(move || {
         let mut builder = Snapshot::builder_for(table_root).at_version(version);
+        let mut latest_builder = None;
         if let Some(tail) = catalog_log_tail {
             builder = builder
-                .with_log_tail(tail.log_tail)
+                .with_log_tail(tail.log_tail.clone())
                 .with_max_catalog_version(tail.max_version);
+            latest_builder = Some((tail.log_tail, tail.max_version));
         }
-        builder.build(task_engine.as_ref())
+        let snapshot = builder.build(task_engine.as_ref())?;
+        // checkpointProtection only restricts checkpoints of protocols we cannot write, so the
+        // latest table state, where the feature and its boundary are configured, is only needed
+        // in that case.
+        let protocol = snapshot.table_configuration().protocol();
+        if PROTOCOL.can_write_to_protocol(protocol).is_ok() {
+            return Ok::<_, delta_kernel::Error>((snapshot, None));
+        }
+        let mut latest = Snapshot::builder_from(snapshot.clone());
+        if let Some((log_tail, max_version)) = latest_builder {
+            latest = latest
+                .with_log_tail(log_tail)
+                .with_max_catalog_version(max_version);
+        }
+        let latest = latest.build(task_engine.as_ref())?;
+        Ok((snapshot, Some(latest)))
     })
     .await
     .map_err(|e| DeltaTableError::Generic(e.to_string()))??;
+
+    if let Some(latest) = latest {
+        check_checkpoint_protection(version, snapshot.table_configuration().protocol(), &latest)?;
+    }
 
     #[allow(deprecated)]
     let rle_key = TableProperty::CheckpointUseRunLengthEncoding.as_ref();
@@ -68,6 +94,48 @@ pub(crate) async fn create_checkpoint_for(
 
     snapshot.checkpoint(engine.as_ref(), None)?;
     Ok(())
+}
+
+/// Enforces rule (b) of the `checkpointProtection` writer feature: a checkpoint for a version
+/// before `delta.requireCheckpointProtectionBeforeVersion` may only be written by a writer that
+/// supports every feature of the table protocol at that version. The feature and the boundary
+/// are read from the `latest` table state, `protocol` is the protocol at `version`.
+///
+/// See <https://github.com/delta-io/delta/blob/master/protocol_rfcs/checkpoint-protection.md>.
+fn check_checkpoint_protection(
+    version: Version,
+    protocol: &Protocol,
+    latest: &Snapshot,
+) -> DeltaResult<()> {
+    let latest_config = latest.table_configuration();
+    let protection_supported = latest_config
+        .protocol()
+        .writer_features()
+        .is_some_and(|features| features.contains(&TableFeature::CheckpointProtection));
+    if !protection_supported {
+        return Ok(());
+    }
+    let Some(boundary) = latest_config
+        .metadata()
+        .configuration()
+        .get(REQUIRE_CHECKPOINT_PROTECTION_BEFORE_VERSION)
+    else {
+        return Ok(());
+    };
+    // An unparsable boundary protects every version, which only requires writer support.
+    if boundary
+        .parse::<Version>()
+        .is_ok_and(|boundary| version >= boundary)
+    {
+        return Ok(());
+    }
+    PROTOCOL.can_write_to_protocol(protocol).map_err(|err| {
+        DeltaTableError::Generic(format!(
+            "Cannot create a checkpoint at version {version}: the table requires checkpoint \
+             protection before version {boundary} and the table protocol at version {version} \
+             is not supported for writing: {err}"
+        ))
+    })
 }
 
 /// Creates checkpoint at current table version
@@ -1350,5 +1418,148 @@ mod table_rule_tests {
 
         let err = table.optimize().await.unwrap_err();
         assert!(err.to_string().contains("OPTIMIZE"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_protection_tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::test_utils::catalog_managed::{metadata_action, write_commits};
+
+    fn commit_info() -> Value {
+        json!({"commitInfo": {"timestamp": 0, "operation": "WRITE"}})
+    }
+
+    fn protocol(writer_features: &[&str]) -> Value {
+        json!({"protocol": {
+            "minReaderVersion": 1,
+            "minWriterVersion": 7,
+            "writerFeatures": writer_features,
+        }})
+    }
+
+    /// Writes a four-version table. v0 has the protocol `v0_protocol`, v2 replaces it with
+    /// `v2_protocol` and sets `v2_configuration`, v1 and v3 are empty commits.
+    fn write_table(
+        dir: &std::path::Path,
+        v0_protocol: Value,
+        v2_protocol: Value,
+        v2_configuration: Value,
+    ) -> Url {
+        let metadata = metadata_action(json!({}));
+        let mut v2_metadata = metadata.clone();
+        v2_metadata["metaData"]["configuration"] = v2_configuration;
+        write_commits(
+            dir,
+            &[
+                vec![commit_info(), v0_protocol, metadata],
+                vec![commit_info()],
+                vec![commit_info(), v2_protocol, v2_metadata],
+                vec![commit_info()],
+            ],
+        );
+        Url::from_directory_path(dir).unwrap()
+    }
+
+    /// v0 carries `rowTracking`, which delta-rs cannot write. v2 drops it and adds
+    /// `checkpointProtection` with the boundary at v2, as `DROP FEATURE` does.
+    fn write_protected_table(dir: &std::path::Path) -> Url {
+        write_table(
+            dir,
+            protocol(&["rowTracking", "domainMetadata"]),
+            protocol(&["domainMetadata", "checkpointProtection"]),
+            json!({"delta.requireCheckpointProtectionBeforeVersion": "2"}),
+        )
+    }
+
+    fn checkpoint_exists(dir: &std::path::Path, version: Version) -> bool {
+        dir.join(format!("_delta_log/{version:020}.checkpoint.parquet"))
+            .exists()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checkpoint_before_protection_boundary_requires_writer_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = write_protected_table(dir.path());
+
+        for version in [0, 1] {
+            let table = open_table_with_version(url.clone(), version).await.unwrap();
+            let err = create_checkpoint(&table).await.unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("checkpoint at version {version}"))
+                    && msg.contains("RowTracking"),
+                "{msg}"
+            );
+            let err =
+                create_checkpoint_from_table_url_and_cleanup(url.clone(), version, Some(false))
+                    .await
+                    .unwrap_err();
+            assert!(err.to_string().contains("checkpoint protection"), "{err}");
+            assert!(!checkpoint_exists(dir.path(), version));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checkpoint_at_or_after_protection_boundary_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = write_protected_table(dir.path());
+
+        let table = open_table_with_version(url.clone(), 2).await.unwrap();
+        create_checkpoint(&table).await.unwrap();
+        assert!(checkpoint_exists(dir.path(), 2));
+
+        let table = crate::open_table(url).await.unwrap();
+        create_checkpoint(&table).await.unwrap();
+        assert!(checkpoint_exists(dir.path(), 3));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_checkpoints_are_allowed_without_protection_or_with_a_supported_protocol() {
+        // Without checkpointProtection, checkpointing an old version is unchanged.
+        let dir = tempfile::tempdir().unwrap();
+        let url = write_table(
+            dir.path(),
+            protocol(&["rowTracking", "domainMetadata"]),
+            protocol(&["domainMetadata"]),
+            json!({}),
+        );
+        let table = open_table_with_version(url, 0).await.unwrap();
+        create_checkpoint(&table).await.unwrap();
+        assert!(checkpoint_exists(dir.path(), 0));
+
+        // With checkpointProtection, a protocol delta-rs can write may be checkpointed.
+        let dir = tempfile::tempdir().unwrap();
+        let url = write_table(
+            dir.path(),
+            protocol(&["domainMetadata"]),
+            protocol(&["domainMetadata", "checkpointProtection"]),
+            json!({"delta.requireCheckpointProtectionBeforeVersion": "2"}),
+        );
+        create_checkpoint_from_table_url_and_cleanup(url, 0, Some(false))
+            .await
+            .unwrap();
+        assert!(checkpoint_exists(dir.path(), 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unparsable_protection_boundary_protects_every_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = write_table(
+            dir.path(),
+            protocol(&["rowTracking", "domainMetadata"]),
+            protocol(&["domainMetadata", "checkpointProtection"]),
+            json!({"delta.requireCheckpointProtectionBeforeVersion": "not-a-version"}),
+        );
+        let err = create_checkpoint_from_table_url_and_cleanup(url, 0, Some(false))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("before version not-a-version"),
+            "{err}"
+        );
+        assert!(!checkpoint_exists(dir.path(), 0));
     }
 }

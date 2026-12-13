@@ -229,9 +229,14 @@ impl ProtocolChecker {
 
     /// Check if delta-rs can write to the given delta table.
     pub fn can_write_to(&self, snapshot: &dyn TableReference) -> Result<(), TransactionError> {
+        self.can_write_to_protocol(snapshot.protocol())
+    }
+
+    /// Check if delta-rs can write to a table with the given protocol.
+    pub fn can_write_to_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
         // NOTE: writers must always support all required reader features
-        self.can_read_from(snapshot)?;
-        let min_writer_version = snapshot.protocol().min_writer_version();
+        self.can_read_from_protocol(protocol)?;
+        let min_writer_version = protocol.min_writer_version();
 
         let required_features: Option<HashSet<TableFeature>> = match min_writer_version {
             0 | 1 => None,
@@ -240,7 +245,7 @@ impl ProtocolChecker {
             4 => Some(WRITER_V4.clone()),
             5 => Some(WRITER_V5.clone()),
             6 => Some(WRITER_V6.clone()),
-            _ => snapshot.protocol().writer_features_set(),
+            _ => protocol.writer_features_set(),
         };
 
         trace!("my writer features: {:?}", self.writer_features);
@@ -362,9 +367,9 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     writer_features.insert(TableFeature::InCommitTimestamp);
     // writer_features.insert(TableFeature::IdentityColumns);
     // `checkpointProtection` is a writer-only feature which constrains checkpoint
-    // creation and metadata cleanup, neither of which this crate performs when
-    // writing. delta-rs only ever appends data, so it can safely claim support
-    // (see https://github.com/delta-io/delta-rs/issues/4462).
+    // creation and metadata cleanup (see https://github.com/delta-io/delta-rs/issues/4462).
+    // Checkpoint creation enforces it in `create_checkpoint_for`. Metadata cleanup does not
+    // check the protection boundary yet.
     writer_features.insert(TableFeature::CheckpointProtection);
 
     ProtocolChecker::new(reader_features, writer_features)
